@@ -1,0 +1,17 @@
+{
+  "name": "smart-attendance-system-demo",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "build": "node scripts/build-assets.cjs && tailwindcss --input frontend/tailwind.css --output frontend/assets/tailwind.css --minify"
+  },
+  "dependencies": {
+    "@element-plus/icons-vue": "2.3.1",
+    "echarts": "5.5.0",
+    "element-plus": "2.5.6",
+    "vue": "3.4.15"
+  },
+  "devDependencies": {
+    "tailwindcss": "3.4.18"
+  }
+}

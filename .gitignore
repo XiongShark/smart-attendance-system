@@ -1,0 +1,12 @@
+.venv/
+.local/
+node_modules/
+frontend/assets/
+backend/model/
+__pycache__/
+*.py[cod]
+*.sqlite*
+*.db
+.env
+.env.*
+.DS_Store

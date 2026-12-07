@@ -1,0 +1,2241 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>教师端 - 智慧课堂考勤系统</title>
+
+    <!-- Vue 3 -->
+    <script src="/assets/vue.global.prod.js"></script>
+
+    <!-- Element Plus -->
+    <link rel="stylesheet" href="/assets/element-plus.css" />
+    <script src="/assets/element-plus.min.js"></script>
+    <script src="/assets/icons-vue.min.js"></script>
+
+    <!-- Tailwind CSS -->
+    <link rel="stylesheet" href="/assets/tailwind.css">
+
+    <!-- ECharts -->
+    <script src="/assets/echarts.min.js"></script>
+
+    <!-- Google Fonts -->
+
+    <style>
+        body {
+            font-family: 'Noto Sans SC', sans-serif;
+            margin: 0;
+            padding: 0;
+            background-color: #f8fafc;
+        }
+        .el-button--primary {
+            --el-button-bg-color: #1e3a8a;
+            --el-button-border-color: #1e3a8a;
+            --el-button-hover-bg-color: #172554;
+        }
+        .anomaly-course-select {
+            width: min(100%, 320px);
+            min-width: 260px;
+        }
+        /* 数据报表：可滚动但不显示滚动条（仍可滚轮） */
+        .reports-hide-scrollbar {
+            -ms-overflow-style: none;
+            scrollbar-width: none;
+        }
+        .reports-hide-scrollbar::-webkit-scrollbar {
+            width: 0;
+            height: 0;
+            display: none;
+        }
+        .reports-chart-card .el-card__body {
+            overflow: hidden !important;
+        }
+    </style>
+</head>
+<body>
+    <div id="app"></div>
+    <script>
+        (function () {
+            const show = (msg) => {
+                const old = document.getElementById('runtime-error-overlay');
+                if (old) old.remove();
+                const panel = document.createElement('pre');
+                panel.id = 'runtime-error-overlay';
+                panel.style.cssText = 'position:fixed;inset:16px;z-index:99999;background:#111827;color:#fca5a5;padding:16px;border-radius:8px;white-space:pre-wrap;overflow:auto;font:12px/1.6 monospace;';
+                panel.textContent = '页面脚本报错\n\n' + msg;
+                document.body.appendChild(panel);
+            };
+            window.addEventListener('error', (e) => {
+                let msg = (e && e.message) ? e.message : '未知错误';
+                if (e && e.filename) {
+                    msg += '\n' + e.filename + (e.lineno != null ? ':' + e.lineno + ':' + (e.colno || '') : '');
+                }
+                if (msg === 'Script error.' || msg.indexOf('Script error') === 0) {
+                    msg += '\n（若为跨域脚本或未暴露详情的错误，请打开 F12 → Console 查看实际堆栈）';
+                }
+                show(msg);
+            });
+            window.addEventListener('unhandledrejection', (e) => {
+                const reason = e && e.reason ? (e.reason.stack || e.reason.message || String(e.reason)) : '未知 Promise 错误';
+                show(reason);
+            });
+        })();
+    </script>
+
+    <script>
+        const { createApp, ref, computed, onMounted, onUnmounted, watch, nextTick } = Vue;
+        const { ElMessage } = ElementPlus;
+
+        // 检查登录状态
+        const userInfo = localStorage.getItem('userInfo');
+        if (!userInfo) {
+            window.location.href = 'login-page.html';
+        }
+
+        const App = {
+            components: {
+                Dashboard: {
+                    setup() {
+                        const chartRef = ref(null);
+                        const chartInstance = ref(null);
+                        const stats = ref({
+                            totalStudents: 0,
+                            todayAttendanceRate: 0,
+                            weekEarlyLeaveCount: 0,
+                            weekAbsentCount: 0
+                        });
+                        const weeklyStats = ref([]);
+                        const notifications = ref([]);
+                        let timerId = null;
+
+                        const sessionDateStr = (item) => (item && item.date ? String(item.date).slice(0, 10) : '');
+                        const parseEventTimeMs = (raw) => {
+                            if (!raw) return 0;
+                            const t = new Date(raw).getTime();
+                            return Number.isNaN(t) ? 0 : t;
+                        };
+                        /** 考勤场次排序：优先点名结束时间，否则用上课日期当日末刻 */
+                        const attendanceEventMs = (item) => {
+                            if (item && item.endTime) return parseEventTimeMs(item.endTime);
+                            const d = sessionDateStr(item);
+                            return d ? parseEventTimeMs(d + 'T23:59:59') : 0;
+                        };
+                        const buildAttendanceSummary = (s) => {
+                            if (!s) return '';
+                            const parts = [];
+                            if (s.present) parts.push(`出勤${s.present}`);
+                            if (s.late) parts.push(`迟到${s.late}`);
+                            if (s.absent) parts.push(`缺勤${s.absent}`);
+                            if (s.earlyLeave) parts.push(`早退${s.earlyLeave}`);
+                            return parts.join('，');
+                        };
+
+                        const loadBaseData = async () => {
+                            const [statsResp, weeklyResp] = await Promise.all([
+                                fetch('/api/reports/dashboard'),
+                                fetch('/api/reports/weekly-stats')
+                            ]);
+                            const statsData = await statsResp.json();
+                            const weeklyData = await weeklyResp.json();
+                            if (!statsResp.ok) throw new Error(statsData.error || '加载系统统计失败');
+                            if (!weeklyResp.ok) throw new Error(weeklyData.error || '加载周趋势失败');
+
+                            stats.value = {
+                                totalStudents: statsData.totalStudents || 0,
+                                todayAttendanceRate: statsData.todayAttendanceRate || 0,
+                                weekEarlyLeaveCount: statsData.weekEarlyLeaveCount != null
+                                    ? statsData.weekEarlyLeaveCount
+                                    : (statsData.weekLateCount || 0),
+                                weekAbsentCount: statsData.weekAbsentCount != null
+                                    ? statsData.weekAbsentCount
+                                    : (statsData.absentWarning || 0)
+                            };
+                            weeklyStats.value = weeklyData || [];
+                        };
+
+                        const renderChart = () => {
+                            if (!chartInstance.value) return;
+                            const rows = weeklyStats.value || [];
+                            const seriesData = [
+                                rows.map(s => s.present || 0),
+                                rows.map(s => s.late || 0),
+                                rows.map(s => s.absent || 0),
+                                rows.map(s => s.earlyLeave || 0),
+                                rows.map(s => s.leave || 0)
+                            ];
+                            let peak = 0;
+                            seriesData.forEach(arr => arr.forEach(v => {
+                                const n = Number(v) || 0;
+                                if (n > peak) peak = n;
+                            }));
+                            const yMax = Math.max(5, Math.ceil(peak * 1.15) || 5);
+                            const yAxisOpt = {
+                                type: 'value',
+                                min: 0,
+                                max: yMax,
+                                axisLabel: { formatter: (v) => String(Math.round(v)) }
+                            };
+                            if (yMax <= 30) {
+                                yAxisOpt.interval = 1;
+                            } else {
+                                yAxisOpt.splitNumber = 6;
+                            }
+
+                            chartInstance.value.clear();
+                            chartInstance.value.setOption({
+                                animation: true,
+                                grid: {
+                                    left: 44,
+                                    right: 12,
+                                    top: 52,
+                                    bottom: 28,
+                                    containLabel: true
+                                },
+                                tooltip: {
+                                    show: true,
+                                    trigger: 'axis',
+                                    axisPointer: {
+                                        type: 'line',
+                                        lineStyle: { type: 'dashed', width: 1, color: '#94a3b8' }
+                                    },
+                                    confine: false,
+                                    appendToBody: true,
+                                    backgroundColor: 'rgba(255,255,255,0.98)',
+                                    borderColor: '#e2e8f0',
+                                    borderWidth: 1,
+                                    textStyle: { color: '#334155', fontSize: 12 },
+                                    extraCssText: 'box-shadow:0 4px 12px rgba(0,0,0,.12);',
+                                    formatter: (params) => {
+                                        const list = Array.isArray(params) ? params : (params ? [params] : []);
+                                        if (!list.length) return '';
+                                        const p0 = list[0];
+                                        if (!p0) return '';
+                                        const day = p0.axisValueLabel != null ? p0.axisValueLabel
+                                            : (p0.name != null ? p0.name
+                                            : (p0.axisValue != null ? p0.axisValue : ''));
+                                        let html = (day !== '' ? String(day) : '—') + '<br/>';
+                                        list.forEach((p) => {
+                                            if (!p) return;
+                                            const raw = p.data;
+                                            const val = (raw != null && typeof raw === 'object' && 'value' in raw)
+                                                ? raw.value
+                                                : (p.value != null ? p.value : raw);
+                                            const mark = p.marker != null ? p.marker : '';
+                                            const name = p.seriesName != null ? p.seriesName : '';
+                                            html += mark + name + '：' + val + '<br/>';
+                                        });
+                                        return html;
+                                    }
+                                },
+                                legend: {
+                                    show: true,
+                                    orient: 'horizontal',
+                                    right: 8,
+                                    top: 6,
+                                    align: 'right',
+                                    itemWidth: 10,
+                                    itemHeight: 10,
+                                    itemGap: 12,
+                                    data: ['出勤', '迟到', '缺勤', '早退', '请假'],
+                                    textStyle: {
+                                        fontSize: 12,
+                                        fontWeight: 'normal',
+                                        color: '#64748b'
+                                    }
+                                },
+                                xAxis: {
+                                    type: 'category',
+                                    data: rows.map(s => s.date),
+                                    axisTick: { alignWithLabel: true },
+                                    axisLabel: { interval: 0, hideOverlap: true }
+                                },
+                                yAxis: yAxisOpt,
+                                series: [
+                                    {
+                                        name: '出勤',
+                                        type: 'bar',
+                                        data: seriesData[0],
+                                        barMaxWidth: 18,
+                                        label: { show: false },
+                                        itemStyle: { color: '#3b82f6' }
+                                    },
+                                    {
+                                        name: '迟到',
+                                        type: 'bar',
+                                        data: seriesData[1],
+                                        barMaxWidth: 18,
+                                        label: { show: false },
+                                        itemStyle: { color: '#f59e0b' }
+                                    },
+                                    {
+                                        name: '缺勤',
+                                        type: 'bar',
+                                        data: seriesData[2],
+                                        barMaxWidth: 18,
+                                        label: { show: false },
+                                        itemStyle: { color: '#ef4444' }
+                                    },
+                                    {
+                                        name: '早退',
+                                        type: 'bar',
+                                        data: seriesData[3],
+                                        barMaxWidth: 18,
+                                        label: { show: false },
+                                        itemStyle: { color: '#a855f7' }
+                                    },
+                                    {
+                                        name: '请假',
+                                        type: 'bar',
+                                        data: seriesData[4],
+                                        barMaxWidth: 18,
+                                        label: { show: false },
+                                        itemStyle: { color: '#ec4899' }
+                                    }
+                                ]
+                            });
+                        };
+
+                        const REALTIME_DYNAMIC_LIMIT = 10;
+
+                        const loadRealtimeNotifications = async () => {
+                            try {
+                                const [historyResp, leaveResp] = await Promise.all([
+                                    fetch('/api/attendance/history?limit=120'),
+                                    fetch('/api/leave-requests?limit=120&status=approved')
+                                ]);
+                                const historyData = await historyResp.json();
+                                const leaveData = await leaveResp.json();
+                                if (!historyResp.ok) throw new Error(historyData.error || '加载考勤动态失败');
+                                if (!leaveResp.ok) throw new Error(leaveData.error || '加载请假动态失败');
+
+                                const attendanceMsgs = (historyData || []).map(item => {
+                                    const sortTs = attendanceEventMs(item);
+                                    const timeStr = sortTs > 0
+                                        ? new Date(sortTs).toLocaleString()
+                                        : (sessionDateStr(item) || '—');
+                                    return {
+                                        kind: 'attendance',
+                                        sortTs,
+                                        time: timeStr,
+                                        titleLine: `${item.courseName || '课程'} - ${(item.className || '').trim() || '未分班'}`,
+                                        detailLine: buildAttendanceSummary(item.summary) || '已完成考勤',
+                                        type: ((item.summary && item.summary.absent) || 0) > 0 ? 'warning' : 'success'
+                                    };
+                                });
+                                const leaveMsgs = (leaveData || []).map(item => {
+                                    const sortTs = parseEventTimeMs(item.createdAt || item.leaveDate);
+                                    const timeStr = sortTs > 0
+                                        ? new Date(sortTs).toLocaleString()
+                                        : (item.leaveDate || '—');
+                                    return {
+                                        kind: 'leave',
+                                        sortTs,
+                                        time: timeStr,
+                                        titleLine: `${item.courseName || '课程'} - ${(item.className || '').trim() || '未分班'}`,
+                                        detailLine: `${item.name || '学生'} · 请假已通过`,
+                                        type: 'info'
+                                    };
+                                });
+                                const merged = [...attendanceMsgs, ...leaveMsgs]
+                                    .sort((a, b) => (b.sortTs || 0) - (a.sortTs || 0))
+                                    .slice(0, REALTIME_DYNAMIC_LIMIT);
+                                notifications.value = merged;
+                            } catch (e) {
+                                console.error(e);
+                            }
+                        };
+
+                        onMounted(() => {
+                            const tryInitChart = () => {
+                                if (!window.echarts || !chartRef.value) return;
+                                try {
+                                    if (!chartInstance.value) {
+                                        chartInstance.value = echarts.init(chartRef.value);
+                                    }
+                                    renderChart();
+                                    chartInstance.value && chartInstance.value.resize();
+                                } catch (e) {
+                                    console.error('ECharts initialization failed:', e);
+                                }
+                            };
+
+                            loadBaseData().then(() => {
+                                loadRealtimeNotifications();
+                                nextTick(() => {
+                                    tryInitChart();
+                                    requestAnimationFrame(() => tryInitChart());
+                                });
+                            }).catch((e) => {
+                                console.error(e);
+                                ElMessage.error(e.message || '加载主页数据失败');
+                            });
+
+                            timerId = setInterval(loadRealtimeNotifications, 15000);
+                            window.addEventListener('resize', () => chartInstance.value && chartInstance.value.resize());
+                        });
+
+                        onUnmounted(() => {
+                            if (timerId) {
+                                clearInterval(timerId);
+                                timerId = null;
+                            }
+                        });
+
+                        return { chartRef, notifications, stats };
+                    },
+                    template: `
+                        <div class="h-full min-h-0 flex flex-col overflow-hidden box-border p-6 md:p-8 pb-6 space-y-6">
+                            <div class="flex justify-between items-center shrink-0">
+                                <h2 class="text-2xl font-bold text-slate-800 m-0">系统主页</h2>
+                                <span class="text-sm text-slate-500">{{ new Date().toLocaleDateString() }}</span>
+                            </div>
+                            <el-row :gutter="20" class="shrink-0">
+                                <el-col :xs="24" :sm="12" :lg="6">
+                                    <el-card shadow="hover" class="!border-none !rounded-xl shadow-sm">
+                                        <div class="flex items-center gap-4">
+                                            <div class="p-3 bg-blue-50 text-blue-600 rounded-lg"><el-icon :size="24"><User /></el-icon></div>
+                                            <div>
+                                                <p class="text-sm text-slate-500 font-medium m-0">总学生数</p>
+                                                <p class="text-2xl font-bold text-slate-800 m-0">{{ stats.totalStudents }}</p>
+                                            </div>
+                                        </div>
+                                    </el-card>
+                                </el-col>
+                                <el-col :xs="24" :sm="12" :lg="6">
+                                    <el-card shadow="hover" class="!border-none !rounded-xl shadow-sm">
+                                        <div class="flex items-center gap-4">
+                                            <div class="p-3 bg-emerald-50 text-emerald-600 rounded-lg"><el-icon :size="24"><CircleCheck /></el-icon></div>
+                                            <div>
+                                                <p class="text-sm text-slate-500 font-medium m-0">今日出勤率</p>
+                                                <p class="text-2xl font-bold text-slate-800 m-0">{{ stats.todayAttendanceRate }}%</p>
+                                            </div>
+                                        </div>
+                                    </el-card>
+                                </el-col>
+                                <el-col :xs="24" :sm="12" :lg="6">
+                                    <el-card shadow="hover" class="!border-none !rounded-xl shadow-sm">
+                                        <div class="flex items-center gap-4">
+                                            <div class="p-3 bg-violet-50 text-violet-600 rounded-lg"><el-icon :size="24"><Timer /></el-icon></div>
+                                            <div>
+                                                <p class="text-sm text-slate-500 font-medium m-0">本周早退（人次）</p>
+                                                <p class="text-2xl font-bold text-slate-800 m-0">{{ stats.weekEarlyLeaveCount }}</p>
+                                            </div>
+                                        </div>
+                                    </el-card>
+                                </el-col>
+                                <el-col :xs="24" :sm="12" :lg="6">
+                                    <el-card shadow="hover" class="!border-none !rounded-xl shadow-sm">
+                                        <div class="flex items-center gap-4">
+                                            <div class="p-3 bg-red-50 text-red-600 rounded-lg"><el-icon :size="24"><Warning /></el-icon></div>
+                                            <div>
+                                                <p class="text-sm text-slate-500 font-medium m-0">本周缺勤（人次）</p>
+                                                <p class="text-2xl font-bold text-slate-800 m-0">{{ stats.weekAbsentCount }}</p>
+                                            </div>
+                                        </div>
+                                    </el-card>
+                                </el-col>
+                            </el-row>
+                            <div class="flex-1 min-h-0 flex flex-col lg:flex-row gap-5">
+                                <div class="flex-1 min-h-[280px] lg:min-h-0 flex flex-col min-w-0">
+                                    <el-card class="!rounded-xl !border-none shadow-sm flex-1 flex flex-col min-h-0" body-style="padding: 24px; display: flex; flex-direction: column; flex: 1; min-height: 0;">
+                                        <div class="flex justify-between items-center mb-4 shrink-0">
+                                            <h3 class="text-lg font-bold text-slate-800 m-0">本周考勤趋势</h3>
+                                        </div>
+                                        <div ref="chartRef" class="flex-1 min-h-[220px] w-full min-w-0"></div>
+                                    </el-card>
+                                </div>
+                                <div class="w-full lg:w-[320px] xl:w-[360px] shrink-0 flex flex-col min-h-[220px] lg:min-h-0 lg:max-w-[40%]">
+                                    <el-card class="!rounded-xl !border-none shadow-sm h-full min-h-0 flex flex-col" body-style="padding: 16px 20px; display: flex; flex-direction: column; flex: 1; min-height: 0;">
+                                        <h3 class="text-lg font-bold text-slate-800 mb-4 m-0 shrink-0">实时动态</h3>
+                                        <div v-if="notifications.length === 0" class="text-sm text-slate-400 py-2 shrink-0">暂无动态</div>
+                                        <div v-else class="flex-1 min-h-0 overflow-y-auto overflow-x-hidden pr-1 -mr-1 reports-hide-scrollbar">
+                                            <el-timeline class="!pl-0">
+                                                <el-timeline-item v-for="(item, index) in notifications" :key="index" :type="item.type" :timestamp="item.time" hollow>
+                                                    <div class="text-sm font-normal text-slate-800 leading-snug">{{ item.titleLine }}</div>
+                                                    <div class="text-xs text-slate-600 mt-1.5 leading-relaxed">{{ item.detailLine }}</div>
+                                                </el-timeline-item>
+                                            </el-timeline>
+                                        </div>
+                                    </el-card>
+                                </div>
+                            </div>
+                        </div>
+                    `
+                },
+                AttendanceScanner: {
+                    setup() {
+                        const selectedCourse = ref(null);
+                        const selectedClass = ref(null);
+                        const phase = ref('start');
+                        const image = ref(null);
+                        const imageFile = ref(null);
+                        const photoRecognition = ref(false);
+                        const sampleCaptured = ref(false);
+                        const nextPhase = { start: 'middle', middle: 'end', end: 'end' };
+                        const sampledPhases = ref([]);
+                        const isProcessing = ref(false);
+                        const isFinalizing = ref(false);
+                        const results = ref([]);
+                        const currentEventId = ref(null);
+                        const exportEventId = ref(null);
+                        const exportDialogVisible = ref(false);
+                        const exportMode = ref('event');
+                        const exportDate = ref(new Date().toISOString().slice(0, 10));
+                        const isExporting = ref(false);
+                        const historyVisible = ref(false);
+                        const historyLoading = ref(false);
+                        const historyEvents = ref([]);
+                        const courses = ref([]);
+                        const classes = ref([]);
+                        const filteredClasses = computed(() => classes.value);
+
+                        const loadCourses = async () => {
+                            const resp = await fetch('/api/courses');
+                            const data = await resp.json();
+                            if (!resp.ok) throw new Error(data.error || '加载课程失败');
+                            courses.value = (data || []).map(c => ({
+                                id: c.id,
+                                courseName: c.courseName || c.name || ''
+                            }));
+                            if (!courses.value.length) {
+                                selectedCourse.value = null;
+                                classes.value = [];
+                                selectedClass.value = null;
+                                return;
+                            }
+                            const hasSelected = courses.value.some(c => c.id === selectedCourse.value);
+                            if (!hasSelected) {
+                                selectedCourse.value = courses.value[0].id;
+                            }
+                        };
+
+                        const loadClassesByCourse = async (courseId) => {
+                            if (!courseId) {
+                                classes.value = [];
+                                selectedClass.value = null;
+                                return;
+                            }
+                            const resp = await fetch(`/api/courses/${courseId}/classes`);
+                            const data = await resp.json();
+                            if (!resp.ok) throw new Error(data.error || '加载班级失败');
+                            classes.value = (data || []).map(cl => ({
+                                id: cl.id,
+                                className: cl.className || cl.name || ''
+                            }));
+                            if (!classes.value.length) {
+                                selectedClass.value = null;
+                                return;
+                            }
+                            const exists = classes.value.some(c => c.id === selectedClass.value);
+                            if (!exists) {
+                                selectedClass.value = classes.value[0].id;
+                            }
+                        };
+
+                        watch(selectedCourse, async (courseId) => {
+                            try {
+                                await loadClassesByCourse(courseId);
+                            } catch (e) {
+                                console.error(e);
+                                ElMessage.error(e.message || '加载班级失败');
+                            }
+                        });
+
+                        watch([selectedCourse, selectedClass], () => {
+                            currentEventId.value = null;
+                            exportEventId.value = null;
+                            results.value = [];
+                            if (image.value) URL.revokeObjectURL(image.value);
+                            image.value = null;
+                            imageFile.value = null;
+                            sampleCaptured.value = false;
+                            sampledPhases.value = [];
+                            phase.value = 'start';
+                        });
+
+                        onMounted(async () => {
+                            try {
+                                await loadCourses();
+                                const options = await fetch('/api/demo/options').then((response) => response.json());
+                                photoRecognition.value = options.photoRecognition === true;
+                            } catch (e) {
+                                console.error(e);
+                                ElMessage.error(e.message || '加载课程失败');
+                            }
+                        });
+
+                        const handleImageUpload = (file) => {
+                            if (image.value) URL.revokeObjectURL(image.value);
+                            image.value = URL.createObjectURL(file.raw);
+                            imageFile.value = file.raw;
+                            processAttendance(false);
+                        };
+
+                        const mapRecordToView = (r) => {
+                            const st = (r.status || 'present').toLowerCase();
+                            let viewStatus = 'Present';
+                            if (st === 'leave') viewStatus = 'Leave';
+                            else if (st === 'absent') viewStatus = 'Absent';
+                            else if (st === 'early_leave') viewStatus = 'EarlyLeave';
+                            else if (st === 'late') viewStatus = 'Late';
+                            return {
+                                id: r.id || r.studentId,
+                                studentId: r.studentNumber || r.studentId || '',
+                                studentName: r.name || r.studentName || '未知',
+                                timestamp: r.checkinTime ? new Date(r.checkinTime).toLocaleTimeString() : '—',
+                                status: viewStatus,
+                                isLate: !!r.isLate,
+                                isEarlyLeave: !!r.isEarlyLeave,
+                                confidence: typeof r.confidence === 'number' ? r.confidence : null
+                            };
+                        };
+
+                        const setResultsFromRecords = (records) => {
+                            results.value = (records || []).map(mapRecordToView);
+                        };
+
+                        const startAttendance = async () => {
+                            if (!selectedClass.value) {
+                                ElMessage.warning('请先选择班级');
+                                return false;
+                            }
+                            const startResp = await fetch('/api/attendance/start', {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({
+                                    classSessionId: selectedClass.value,
+                                    ruleId: 1,
+                                    timeSlot: '示例课堂',
+                                    location: '演示楼 A-01'
+                                })
+                            });
+                            const startData = await startResp.json();
+                            if (!startResp.ok || !startData.eventId) {
+                                throw new Error(startData.error || '开始采集失败');
+                            }
+                            currentEventId.value = startData.eventId;
+                            exportEventId.value = startData.eventId;
+                            ElMessage.success('考勤已开始');
+                            return true;
+                        };
+
+                        const processAttendance = async (sample = true) => {
+                            if (isProcessing.value || sampledPhases.value.includes(phase.value)) return;
+                            isProcessing.value = true;
+                            try {
+                                if (!currentEventId.value && !await startAttendance()) return;
+                                const capturedPhase = phase.value;
+                                const payload = { eventId: currentEventId.value, phase: capturedPhase, sample };
+                                if (!sample) {
+                                    payload.image = await new Promise((resolve, reject) => {
+                                        const reader = new FileReader();
+                                        reader.onload = () => resolve(reader.result);
+                                        reader.onerror = () => reject(new Error('无法读取图片'));
+                                        reader.readAsDataURL(imageFile.value);
+                                    });
+                                }
+                                const resp = await fetch('/api/attendance/recognize', {
+                                    method: 'POST',
+                                    headers: { 'Content-Type': 'application/json' },
+                                    body: JSON.stringify(payload)
+                                });
+                                const data = await resp.json();
+                                if (!resp.ok) throw new Error(data.error || '采集失败');
+                                setResultsFromRecords(data.results);
+                                sampledPhases.value.push(capturedPhase);
+                                sampleCaptured.value = sample;
+                                if (sample && image.value) {
+                                    URL.revokeObjectURL(image.value);
+                                    image.value = null;
+                                    imageFile.value = null;
+                                }
+                                phase.value = nextPhase[capturedPhase];
+                                ElMessage.success(`${sample ? '示例采集' : '本地识别'}完成 · ${data.recognizedCount} 人`);
+                            } catch (error) {
+                                ElMessage.error(error.message || '采集失败');
+                            } finally {
+                                isProcessing.value = false;
+                            }
+                        };
+
+                        const finalizeAttendance = async () => {
+                            if (!currentEventId.value) {
+                                ElMessage.warning('当前没有进行中的考勤');
+                                return;
+                            }
+                            isFinalizing.value = true;
+                            try {
+                                const resp = await fetch(`/api/attendance/events/${currentEventId.value}/finalize`, {
+                                    method: 'POST',
+                                    headers: { 'Content-Type': 'application/json' }
+                                });
+                                const data = await resp.json();
+                                if (!resp.ok || !data.success) {
+                                    throw new Error(data.error || '确认失败');
+                                }
+                                setResultsFromRecords(data.records);
+                                exportEventId.value = currentEventId.value;
+                                currentEventId.value = null;
+                                sampledPhases.value = [];
+                                phase.value = 'start';
+                                if (data.event) {
+                                    const row = {
+                                        eventId: data.event.id,
+                                        courseName: data.event.courseName || '',
+                                        className: data.event.className || '',
+                                        date: data.event.date || null,
+                                        timeSlot: data.event.timeSlot || '',
+                                        startTime: data.event.startTime || null,
+                                        endTime: data.event.endTime || null,
+                                        summary: data.summary || { total: 0, present: 0, absent: 0, late: 0, earlyLeave: 0 },
+                                        phases: data.phases || []
+                                    };
+                                    const exists = historyEvents.value.some(e => e.eventId === row.eventId);
+                                    if (!exists) {
+                                        historyEvents.value.unshift(row);
+                                    }
+                                }
+                                const s = data.summary || {};
+                                ElMessage.success(`本节课已完成：出勤${s.present || 0}，缺勤${s.absent || 0}，迟到${s.late || 0}，早退${s.earlyLeave || 0}`);
+                            } catch (e) {
+                                console.error(e);
+                                ElMessage.error(e.message || '确认失败');
+                            } finally {
+                                isFinalizing.value = false;
+                            }
+                        };
+
+                        const openHistory = async () => {
+                            historyVisible.value = true;
+                            historyLoading.value = true;
+                            try {
+                                const params = new URLSearchParams();
+                                params.append('limit', '30');
+                                const resp = await fetch(`/api/attendance/history?${params.toString()}`);
+                                const data = await resp.json();
+                                if (!resp.ok) throw new Error(data.error || '加载历史记录失败');
+                                historyEvents.value = data || [];
+                            } catch (e) {
+                                console.error(e);
+                                ElMessage.error(e.message || '加载历史记录失败');
+                            } finally {
+                                historyLoading.value = false;
+                            }
+                        };
+
+
+                        const openExportDialog = () => {
+                            if (!currentEventId.value && !exportEventId.value) {
+                                exportMode.value = 'filter';
+                            } else {
+                                exportMode.value = 'event';
+                            }
+                            exportDialogVisible.value = true;
+                        };
+
+                        const exportCurrentEvent = async () => {
+                            try {
+                                isExporting.value = true;
+                                const targetEventId = currentEventId.value || exportEventId.value;
+                                let url = '';
+                                if (exportMode.value === 'event') {
+                                    if (!targetEventId) {
+                                        throw new Error('当前没有可导出的场次，请选择“按课程+班级+日期导出”');
+                                    }
+                                    url = `/api/reports/session-details?event_id=${targetEventId}`;
+                                } else {
+                                    if (!selectedCourse.value || !selectedClass.value) {
+                                        ElMessage.warning('请先选择课程和班级后再导出');
+                                        return;
+                                    }
+                                    if (!exportDate.value) {
+                                        ElMessage.warning('请选择导出日期');
+                                        return;
+                                    }
+                                    url = `/api/reports/session-details?course_id=${selectedCourse.value}&class_id=${selectedClass.value}&date=${exportDate.value}`;
+                                }
+
+                                const resp = await fetch(url);
+                                const data = await resp.json();
+                                if (!resp.ok) throw new Error(data.error || '导出失败');
+
+                                const headers = ['姓名', '学号', '主状态', '迟到', '早退', '上课前', '上课中', '下课前', '首次出现轮次', '最后出现轮次', '签到时间', '置信度'];
+                                const phaseLabel = (p) => ({ S: '上课前', M: '上课中', E: '下课前' }[p] || '');
+                                const mainStatusText = (s) => {
+                                    const x = (s || '').toLowerCase();
+                                    if (x === 'present') return '已到';
+                                    if (x === 'late') return '迟到';
+                                    if (x === 'early_leave') return '早退';
+                                    if (x === 'leave') return '请假';
+                                    return '缺勤';
+                                };
+                                const rows = (data.records || []).map(r => ([
+                                    r.name || '',
+                                    r.studentNumber || '',
+                                    mainStatusText(r.status),
+                                    ((r.status || '').toLowerCase() === 'late' ? '是' : '否'),
+                                    (r.isEarlyLeave ? '是' : '否'),
+                                    (r.seenStart ? '是' : '否'),
+                                    (r.seenMiddle ? '是' : '否'),
+                                    (r.seenEnd ? '是' : '否'),
+                                    phaseLabel(r.firstSeenPhase),
+                                    phaseLabel(r.lastSeenPhase),
+                                    r.checkinTime || '',
+                                    (r.confidence ?? '')
+                                ]));
+                                const esc = (v) => `"${String(v).replace(/"/g, '""')}"`;
+                                const csv = [headers, ...rows].map(line => line.map(esc).join(',')).join('\n');
+                                const blob = new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8;' });
+                                const objectUrl = URL.createObjectURL(blob);
+                                const a = document.createElement('a');
+                                const course = data.event?.courseName || '课程';
+                                const date = data.event?.date || new Date().toISOString().slice(0, 10);
+                                a.href = objectUrl;
+                                a.download = `考勤明细_${course}_${date}.csv`;
+                                document.body.appendChild(a);
+                                a.click();
+                                document.body.removeChild(a);
+                                URL.revokeObjectURL(objectUrl);
+                                ElMessage.success('导出成功');
+                                exportDialogVisible.value = false;
+                            } catch (e) {
+                                console.error(e);
+                                ElMessage.error(e.message || '导出失败');
+                            } finally {
+                                isExporting.value = false;
+                            }
+                        };
+
+                        const stats = computed(() => ({
+                            present: results.value.filter(r => r.status === 'Present').length,
+                            leave: results.value.filter(r => r.status === 'Leave').length,
+                            late: results.value.filter(r => r.status === 'Late').length,
+                            absent: results.value.filter(r => r.status === 'Absent').length,
+                            early: results.value.filter(r => r.status === 'EarlyLeave').length
+                        }));
+
+                        const timeSlotLabel = (slot) => {
+                            if (slot === 'start') return '上课前';
+                            if (slot === 'middle') return '上课中';
+                            if (slot === 'end') return '下课前';
+                            return slot || '';
+                        };
+
+                        const phaseLabel = (phaseCode) => {
+                            if (phaseCode === 'S' || phaseCode === 'start') return '上课前';
+                            if (phaseCode === 'M' || phaseCode === 'middle') return '上课中';
+                            if (phaseCode === 'E' || phaseCode === 'end') return '下课前';
+                            return '';
+                        };
+
+                        const historyPhaseLabel = (phases) => {
+                            if (!Array.isArray(phases) || !phases.length) return '未识别';
+                            const labels = phases.map(phaseLabel).filter(Boolean);
+                            return labels.length ? labels.join(' / ') : '未识别';
+                        };
+
+                        return {
+                            selectedCourse, selectedClass, phase, image, photoRecognition, sampleCaptured,
+                            sampledPhases, isProcessing, isFinalizing,
+                            results, courses, classes, filteredClasses, handleImageUpload, processAttendance, startAttendance,
+                            finalizeAttendance, openHistory, openExportDialog, exportCurrentEvent, stats, currentEventId, exportEventId,
+                            historyVisible, historyLoading, historyEvents, timeSlotLabel, historyPhaseLabel,
+                            exportDialogVisible, exportMode, exportDate, isExporting
+                        };
+                    },
+                    template: `
+                        <div class="p-8 h-full flex flex-col gap-6">
+                            <div class="flex justify-between items-center">
+                                <h2 class="text-2xl font-bold text-slate-800 m-0">实时考勤点名</h2>
+                                <div class="flex gap-2">
+                                    <el-button @click="openHistory">历史记录</el-button>
+                                    <el-button type="primary" @click="openExportDialog">导出报表</el-button>
+                                </div>
+                            </div>
+                            <div class="grid grid-cols-1 lg:grid-cols-3 gap-6 h-full">
+                                <div class="lg:col-span-2 flex flex-col gap-6">
+                                    <el-card class="!rounded-xl !border-none shadow-sm">
+                                        <div class="flex flex-wrap gap-4 items-end">
+                                            <div>
+                                                <label class="text-xs text-slate-500 font-semibold uppercase block mb-1">选择课程</label>
+                                                <el-select v-model="selectedCourse" placeholder="选择课程" style="width: 200px">
+                                                    <el-option v-for="item in courses" :key="item.id" :label="item.courseName" :value="item.id" />
+                                                </el-select>
+                                            </div>
+                                            <div>
+                                                <label class="text-xs text-slate-500 font-semibold uppercase block mb-1">选择班级</label>
+                                                <el-select v-model="selectedClass" placeholder="选择班级" style="width: 180px">
+                                                    <el-option v-for="item in filteredClasses" :key="item.id" :label="item.className" :value="item.id" />
+                                                </el-select>
+                                            </div>
+                                            <div>
+                                                <label class="text-xs text-slate-500 font-semibold uppercase block mb-1">点名时段</label>
+                                                <el-radio-group v-model="phase">
+                                                    <el-radio-button label="start">上课前</el-radio-button>
+                                                    <el-radio-button label="middle">上课中</el-radio-button>
+                                                    <el-radio-button label="end">下课前</el-radio-button>
+                                                </el-radio-group>
+                                            </div>
+                                            <div class="flex-1"></div>
+                                            <el-button type="primary" :loading="isProcessing"
+                                                :disabled="!selectedClass || sampledPhases.includes(phase)"
+                                                @click="processAttendance()">采集示例数据</el-button>
+                                            <el-upload v-if="photoRecognition" action="#" accept="image/*"
+                                                :disabled="isProcessing || !selectedClass || sampledPhases.includes(phase)"
+                                                :auto-upload="false" :on-change="handleImageUpload" :show-file-list="false">
+                                                <el-button>本地图片识别</el-button>
+                                            </el-upload>
+                                    </el-card>
+                                    <div class="flex-1 bg-slate-100 rounded-xl border-2 border-dashed border-slate-300 flex items-center justify-center relative overflow-hidden min-h-[400px]">
+                                        <img v-if="image" :src="image" class="max-h-full max-w-full object-contain" />
+                                        <div v-else class="text-center text-slate-400">
+                                            <el-icon :size="48" class="mb-2"><Picture /></el-icon>
+                                            <p class="text-lg font-medium text-slate-500 m-0">{{ sampleCaptured ? '已使用虚构到课数据' : '等待采集' }}</p>
+                                            <p class="text-sm m-0">按课前、课中、课末采集，随后确认考勤。</p>
+                                        </div>
+                                        <div v-if="isProcessing" class="absolute inset-0 bg-black/50 flex flex-col items-center justify-center text-white backdrop-blur-sm z-10">
+                                            <el-icon class="is-loading mb-2" :size="48"><Loading /></el-icon>
+                                            <p class="text-lg font-medium">正在更新考勤…</p>
+                                        </div>
+                                    </div>
+                                    <div class="flex justify-end gap-3">
+                                        <el-button type="success" size="large" :loading="isFinalizing" :disabled="!currentEventId || isProcessing" @click="finalizeAttendance">
+                                            确认本节课考勤完成
+                                        </el-button>
+                                    </div>
+                                </div>
+                                <el-card class="!rounded-xl !border-none shadow-sm flex flex-col h-full overflow-hidden !p-0" body-style="padding: 0; display: flex; flex-direction: column; height: 100%;">
+                                    <div class="p-4 border-b border-slate-100 bg-slate-50">
+                                        <h3 class="font-bold text-slate-800 mb-2 mt-0">识别结果统计</h3>
+                                        <div class="flex justify-between text-center gap-2">
+                                            <div class="flex-1 bg-emerald-50 p-2 rounded border border-emerald-100">
+                                                <div class="text-emerald-600 font-bold text-xl">{{ stats.present }}</div>
+                                                <div class="text-xs text-emerald-700">出勤</div>
+                                            </div>
+                                            <div class="flex-1 bg-blue-50 p-2 rounded border border-blue-100">
+                                                <div class="text-blue-600 font-bold text-xl">{{ stats.leave }}</div>
+                                                <div class="text-xs text-blue-700">请假</div>
+                                            </div>
+                                            <div class="flex-1 bg-amber-50 p-2 rounded border border-amber-100">
+                                                <div class="text-amber-600 font-bold text-xl">{{ stats.late }}</div>
+                                                <div class="text-xs text-amber-700">迟到</div>
+                                            </div>
+                                            <div class="flex-1 bg-red-50 p-2 rounded border border-red-100">
+                                                <div class="text-red-600 font-bold text-xl">{{ stats.absent }}</div>
+                                                <div class="text-xs text-red-700">缺勤</div>
+                                            </div>
+                                            <div class="flex-1 bg-slate-100 p-2 rounded border border-slate-200">
+                                                <div class="text-slate-600 font-bold text-xl">{{ stats.early }}</div>
+                                                <div class="text-xs text-slate-700">早退</div>
+                                            </div>
+                                        </div>
+                                    </div>
+                                    <div class="flex-1 overflow-y-auto p-2">
+                                        <div v-if="results.length === 0" class="h-full flex flex-col items-center justify-center text-slate-400 space-y-2">
+                                            <el-icon :size="32"><User /></el-icon>
+                                            <p class="text-sm">等待识别结果...</p>
+                                        </div>
+                                        <div v-else class="space-y-2">
+                                            <div v-for="record in results" :key="record.id" class="flex items-center justify-between p-3 bg-white hover:bg-slate-50 rounded-lg border border-slate-100">
+                                                <div class="flex items-center gap-3">
+                                                    <el-avatar :size="32" class="!bg-slate-200 !text-slate-600 font-bold">{{ record.studentName[0] }}</el-avatar>
+                                                    <div>
+                                                        <p class="text-sm font-medium text-slate-800 m-0">{{ record.studentName }}</p>
+                                                        <p class="text-xs text-slate-500 m-0">{{ record.studentId }}</p>
+                                                    </div>
+                                                </div>
+                                                <div class="text-right">
+                                                    <el-tag :type="record.status === 'Present' ? 'success' : (record.status === 'Late' ? 'warning' : (record.status === 'Leave' ? 'info' : (record.status === 'EarlyLeave' ? 'warning' : 'danger')))" size="small" effect="light">
+                                                        {{ record.status === 'Present' ? '已到' : (record.status === 'Late' ? '迟到' : (record.status === 'Leave' ? '请假' : (record.status === 'EarlyLeave' ? '早退' : '缺勤'))) }}
+                                                    </el-tag>
+                                                    <p class="text-[10px] text-slate-400 mt-1 m-0">
+                                                        置信度:
+                                                        <template v-if="record.confidence != null">{{ (record.confidence * 100).toFixed(0) }}%</template>
+                                                        <template v-else-if="record.status === 'Absent'">—（本轮未比对到底库）</template>
+                                                        <template v-else>—</template>
+                                                    </p>
+                                                </div>
+                                            </div>
+                                        </div>
+                                    </div>
+                                </el-card>
+                            </div>
+                            <el-dialog v-model="historyVisible" title="历史记录" width="1120px" top="5vh">
+                                <el-table :data="historyEvents" v-loading="historyLoading" stripe max-height="65vh">
+                                    <el-table-column prop="date" label="日期" width="120" />
+                                    <el-table-column prop="courseName" label="课程" min-width="180" />
+                                    <el-table-column prop="className" label="班级" min-width="120" />
+                                    <el-table-column label="时段" width="100">
+                                        <template #default="scope">{{ timeSlotLabel(scope.row.timeSlot) }}</template>
+                                    </el-table-column>
+                                    <el-table-column label="识别轮次" min-width="220">
+                                        <template #default="scope">{{ historyPhaseLabel(scope.row.phases) }}</template>
+                                    </el-table-column>
+                                    <el-table-column label="结果汇总" min-width="260">
+                                        <template #default="scope">
+                                            <span class="text-emerald-600">出勤 {{ scope.row.summary?.present || 0 }}</span>
+                                            <span class="mx-2 text-amber-500">迟到 {{ scope.row.summary?.late || 0 }}</span>
+                                            <span class="mx-2 text-red-500">缺勤 {{ scope.row.summary?.absent || 0 }}</span>
+                                            <span class="text-slate-500">早退 {{ scope.row.summary?.earlyLeave || 0 }}</span>
+                                        </template>
+                                    </el-table-column>
+                                    <el-table-column label="状态" width="100">
+                                        <template #default="scope">
+                                            <el-tag type="success" size="small">已完成</el-tag>
+                                        </template>
+                                    </el-table-column>
+                                </el-table>
+                            </el-dialog>
+                            <el-dialog v-model="exportDialogVisible" title="导出报表" width="560px">
+                                <el-form label-position="top">
+                                    <el-form-item label="导出方式">
+                                        <el-radio-group v-model="exportMode">
+                                            <el-radio label="event">按当前/最近场次导出</el-radio>
+                                            <el-radio label="filter">按课程 + 班级 + 日期导出</el-radio>
+                                        </el-radio-group>
+                                    </el-form-item>
+                                    <el-alert
+                                        v-if="exportMode === 'event'"
+                                        type="info"
+                                        :closable="false"
+                                        show-icon
+                                        title="将导出当前进行中或最近一次确认完成的场次。"
+                                    />
+                                    <template v-else>
+                                        <el-form-item label="课程">
+                                            <el-select v-model="selectedCourse" placeholder="选择课程" class="w-full">
+                                                <el-option v-for="item in courses" :key="item.id" :label="item.courseName" :value="item.id" />
+                                            </el-select>
+                                        </el-form-item>
+                                        <el-form-item label="班级">
+                                            <el-select v-model="selectedClass" placeholder="选择班级" class="w-full">
+                                                <el-option v-for="item in filteredClasses" :key="item.id" :label="item.className" :value="item.id" />
+                                            </el-select>
+                                        </el-form-item>
+                                        <el-form-item label="日期">
+                                            <el-date-picker v-model="exportDate" type="date" value-format="YYYY-MM-DD" placeholder="选择日期" class="w-full" />
+                                        </el-form-item>
+                                    </template>
+                                </el-form>
+                                <template #footer>
+                                    <el-button @click="exportDialogVisible = false">取消</el-button>
+                                    <el-button type="primary" :loading="isExporting" @click="exportCurrentEvent">确认导出</el-button>
+                                </template>
+                            </el-dialog>
+                        </div>
+                    `
+                },
+                CourseClassManager: {
+                    setup() {
+                        const courses = ref([]);
+                        const classes = ref([]);
+                        const loadingCourses = ref(false);
+                        const loadingClasses = ref(false);
+                        const courseDialogVisible = ref(false);
+                        const classDialogVisible = ref(false);
+                        const editCourseDialogVisible = ref(false);
+                        const editClassDialogVisible = ref(false);
+                        const classFilterCourseId = ref(null);
+
+                        const courseFormRef = ref(null);
+                        const classFormRef = ref(null);
+                        const editCourseFormRef = ref(null);
+                        const editClassFormRef = ref(null);
+                        const creatingCourse = ref(false);
+                        const creatingClass = ref(false);
+                        const updatingCourse = ref(false);
+                        const updatingClass = ref(false);
+
+                        const courseForm = ref({
+                            courseName: '',
+                            courseCode: ''
+                        });
+                        const classForm = ref({
+                            courseId: null,
+                            className: ''
+                        });
+                        const editCourseForm = ref({
+                            id: null,
+                            courseName: '',
+                            courseCode: ''
+                        });
+                        const editClassForm = ref({
+                            id: null,
+                            courseId: null,
+                            className: ''
+                        });
+
+                        const courseRules = {
+                            courseName: [{ required: true, message: '请输入课程名称', trigger: 'blur' }],
+                            courseCode: [{ required: true, message: '请输入课程编号', trigger: 'blur' }]
+                        };
+                        const classRules = {
+                            courseId: [{ required: true, message: '请选择所属课程', trigger: 'change' }],
+                            className: [{ required: true, message: '请输入班级名称', trigger: 'blur' }]
+                        };
+
+                        const loadCourses = async () => {
+                            loadingCourses.value = true;
+                            try {
+                                const resp = await fetch('/api/courses');
+                                const data = await resp.json();
+                                if (!resp.ok) throw new Error(data.error || '加载课程失败');
+                                courses.value = data || [];
+                                if (!classForm.value.courseId && courses.value.length) {
+                                    classForm.value.courseId = courses.value[0].id;
+                                }
+                            } catch (e) {
+                                console.error(e);
+                                ElMessage.error(e.message || '加载课程失败');
+                            } finally {
+                                loadingCourses.value = false;
+                            }
+                        };
+
+                        const loadClasses = async () => {
+                            loadingClasses.value = true;
+                            try {
+                                let url = '/api/classes';
+                                if (classFilterCourseId.value) {
+                                    url += `?course_id=${classFilterCourseId.value}`;
+                                }
+                                const resp = await fetch(url);
+                                const data = await resp.json();
+                                if (!resp.ok) throw new Error(data.error || '加载班级失败');
+                                classes.value = data || [];
+                            } catch (e) {
+                                console.error(e);
+                                ElMessage.error(e.message || '加载班级失败');
+                            } finally {
+                                loadingClasses.value = false;
+                            }
+                        };
+
+                        watch(classFilterCourseId, () => {
+                            loadClasses();
+                        });
+
+                        const openCreateCourse = () => {
+                            courseForm.value = { courseName: '', courseCode: '' };
+                            courseDialogVisible.value = true;
+                        };
+
+                        const openCreateClass = () => {
+                            classForm.value = {
+                                courseId: courses.value[0]?.id || null,
+                                className: ''
+                            };
+                            classDialogVisible.value = true;
+                        };
+
+                        const openEditCourse = (row) => {
+                            editCourseForm.value = {
+                                id: row.id,
+                                courseName: row.courseName || '',
+                                courseCode: row.courseCode || ''
+                            };
+                            editCourseDialogVisible.value = true;
+                        };
+
+                        const openEditClass = (row) => {
+                            editClassForm.value = {
+                                id: row.id,
+                                courseId: row.courseId || null,
+                                className: row.className || ''
+                            };
+                            editClassDialogVisible.value = true;
+                        };
+
+                        const submitCreateCourse = () => {
+                            if (!courseFormRef.value) return;
+                            courseFormRef.value.validate(async (valid) => {
+                                if (!valid) return;
+                                creatingCourse.value = true;
+                                try {
+                                    const resp = await fetch('/api/courses', {
+                                        method: 'POST',
+                                        headers: { 'Content-Type': 'application/json' },
+                                        body: JSON.stringify(courseForm.value)
+                                    });
+                                    const data = await resp.json();
+                                    if (!resp.ok || !data.success) throw new Error(data.error || '新增课程失败');
+                                    courseDialogVisible.value = false;
+                                    ElMessage.success('课程创建成功');
+                                    await loadCourses();
+                                } catch (e) {
+                                    console.error(e);
+                                    ElMessage.error(e.message || '新增课程失败');
+                                } finally {
+                                    creatingCourse.value = false;
+                                }
+                            });
+                        };
+
+                        const submitCreateClass = () => {
+                            if (!classFormRef.value) return;
+                            classFormRef.value.validate(async (valid) => {
+                                if (!valid) return;
+                                creatingClass.value = true;
+                                try {
+                                    const resp = await fetch('/api/classes', {
+                                        method: 'POST',
+                                        headers: { 'Content-Type': 'application/json' },
+                                        body: JSON.stringify(classForm.value)
+                                    });
+                                    const data = await resp.json();
+                                    if (!resp.ok || !data.success) throw new Error(data.error || '新增班级失败');
+                                    classDialogVisible.value = false;
+                                    ElMessage.success('班级创建成功');
+                                    await loadClasses();
+                                } catch (e) {
+                                    console.error(e);
+                                    ElMessage.error(e.message || '新增班级失败');
+                                } finally {
+                                    creatingClass.value = false;
+                                }
+                            });
+                        };
+
+                        const submitEditCourse = () => {
+                            if (!editCourseFormRef.value) return;
+                            editCourseFormRef.value.validate(async (valid) => {
+                                if (!valid) return;
+                                updatingCourse.value = true;
+                                try {
+                                    const resp = await fetch(`/api/courses/${editCourseForm.value.id}`, {
+                                        method: 'PUT',
+                                        headers: { 'Content-Type': 'application/json' },
+                                        body: JSON.stringify({
+                                            courseName: editCourseForm.value.courseName,
+                                            courseCode: editCourseForm.value.courseCode
+                                        })
+                                    });
+                                    const data = await resp.json();
+                                    if (!resp.ok || !data.success) throw new Error(data.error || '修改课程失败');
+                                    editCourseDialogVisible.value = false;
+                                    ElMessage.success('课程修改成功');
+                                    await loadCourses();
+                                    await loadClasses();
+                                } catch (e) {
+                                    console.error(e);
+                                    ElMessage.error(e.message || '修改课程失败');
+                                } finally {
+                                    updatingCourse.value = false;
+                                }
+                            });
+                        };
+
+                        const submitEditClass = () => {
+                            if (!editClassFormRef.value) return;
+                            editClassFormRef.value.validate(async (valid) => {
+                                if (!valid) return;
+                                updatingClass.value = true;
+                                try {
+                                    const resp = await fetch(`/api/classes/${editClassForm.value.id}`, {
+                                        method: 'PUT',
+                                        headers: { 'Content-Type': 'application/json' },
+                                        body: JSON.stringify({
+                                            className: editClassForm.value.className,
+                                            courseId: editClassForm.value.courseId
+                                        })
+                                    });
+                                    const data = await resp.json();
+                                    if (!resp.ok || !data.success) throw new Error(data.error || '修改班级失败');
+                                    editClassDialogVisible.value = false;
+                                    ElMessage.success('班级修改成功');
+                                    await loadClasses();
+                                    await loadCourses();
+                                } catch (e) {
+                                    console.error(e);
+                                    ElMessage.error(e.message || '修改班级失败');
+                                } finally {
+                                    updatingClass.value = false;
+                                }
+                            });
+                        };
+
+                        onMounted(async () => {
+                            await loadCourses();
+                            await loadClasses();
+                        });
+
+                        return {
+                            courses,
+                            classes,
+                            loadingCourses,
+                            loadingClasses,
+                            classFilterCourseId,
+                            courseDialogVisible,
+                            classDialogVisible,
+                            editCourseDialogVisible,
+                            editClassDialogVisible,
+                            courseFormRef,
+                            classFormRef,
+                            editCourseFormRef,
+                            editClassFormRef,
+                            courseForm,
+                            classForm,
+                            editCourseForm,
+                            editClassForm,
+                            courseRules,
+                            classRules,
+                            creatingCourse,
+                            creatingClass,
+                            updatingCourse,
+                            updatingClass,
+                            openCreateCourse,
+                            openCreateClass,
+                            openEditCourse,
+                            openEditClass,
+                            submitCreateCourse,
+                            submitCreateClass,
+                            submitEditCourse,
+                            submitEditClass,
+                            loadCourses,
+                            loadClasses
+                        };
+                    },
+                    template: `
+                        <div class="p-8 space-y-6 h-full overflow-y-auto">
+                            <div class="flex items-center justify-between">
+                                <h2 class="text-2xl font-bold text-slate-800 m-0">课程 / 班级管理</h2>
+                                <div class="flex gap-2">
+                                    <el-button @click="loadCourses">刷新课程</el-button>
+                                    <el-button @click="loadClasses">刷新班级</el-button>
+                                </div>
+                            </div>
+
+                            <el-row :gutter="20">
+                                <el-col :xs="24" :lg="12">
+                                    <el-card class="!rounded-xl !border-none shadow-sm">
+                                        <div class="flex items-center justify-between mb-4">
+                                            <h3 class="text-lg font-bold text-slate-800 m-0">课程列表</h3>
+                                            <el-button type="primary" @click="openCreateCourse">新增课程</el-button>
+                                        </div>
+                                        <el-table :data="courses" v-loading="loadingCourses" stripe>
+                                            <el-table-column prop="id" label="ID" width="70" />
+                                            <el-table-column prop="courseName" label="课程名称" min-width="150" />
+                                            <el-table-column prop="courseCode" label="课程编号" width="140" />
+                                            <el-table-column prop="teacherName" label="任课教师" min-width="120">
+                                                <template #default="scope">{{ scope.row.teacherName || '未绑定' }}</template>
+                                            </el-table-column>
+                                            <el-table-column label="操作" width="100" align="center">
+                                                <template #default="scope">
+                                                    <el-button type="primary" link icon="Edit" @click="openEditCourse(scope.row)">修改</el-button>
+                                                </template>
+                                            </el-table-column>
+                                        </el-table>
+                                    </el-card>
+                                </el-col>
+
+                                <el-col :xs="24" :lg="12">
+                                    <el-card class="!rounded-xl !border-none shadow-sm">
+                                        <div class="flex items-center justify-between mb-4">
+                                            <h3 class="text-lg font-bold text-slate-800 m-0">班级列表</h3>
+                                            <el-button type="primary" @click="openCreateClass">新增班级</el-button>
+                                        </div>
+                                        <div class="mb-4">
+                                            <el-select v-model="classFilterCourseId" clearable placeholder="按课程筛选班级" class="w-full">
+                                                <el-option v-for="item in courses" :key="item.id" :label="item.courseName" :value="item.id" />
+                                            </el-select>
+                                        </div>
+                                        <el-table :data="classes" v-loading="loadingClasses" stripe>
+                                            <el-table-column prop="id" label="ID" width="70" />
+                                            <el-table-column prop="className" label="班级名称" min-width="140" />
+                                            <el-table-column prop="courseName" label="所属课程" min-width="160" />
+                                            <el-table-column prop="studentCount" label="学生人数" width="100" />
+                                            <el-table-column label="操作" width="100" align="center">
+                                                <template #default="scope">
+                                                    <el-button type="primary" link icon="Edit" @click="openEditClass(scope.row)">修改</el-button>
+                                                </template>
+                                            </el-table-column>
+                                        </el-table>
+                                    </el-card>
+                                </el-col>
+                            </el-row>
+
+                            <el-dialog v-model="courseDialogVisible" title="新增课程" width="520px">
+                                <el-form :model="courseForm" :rules="courseRules" ref="courseFormRef" label-position="top">
+                                    <el-form-item label="课程名称" prop="courseName">
+                                        <el-input v-model="courseForm.courseName" placeholder="例如：人工智能导论" />
+                                    </el-form-item>
+                                    <el-form-item label="课程编号" prop="courseCode">
+                                        <el-input v-model="courseForm.courseCode" placeholder="例如：CS102" />
+                                    </el-form-item>
+                                </el-form>
+                                <template #footer>
+                                    <el-button @click="courseDialogVisible = false">取消</el-button>
+                                    <el-button type="primary" :loading="creatingCourse" @click="submitCreateCourse">确认创建</el-button>
+                                </template>
+                            </el-dialog>
+
+                            <el-dialog v-model="classDialogVisible" title="新增班级" width="520px">
+                                <el-form :model="classForm" :rules="classRules" ref="classFormRef" label-position="top">
+                                    <el-form-item label="所属课程" prop="courseId">
+                                        <el-select v-model="classForm.courseId" placeholder="请选择课程" class="w-full">
+                                            <el-option v-for="item in courses" :key="item.id" :label="item.courseName" :value="item.id" />
+                                        </el-select>
+                                    </el-form-item>
+                                    <el-form-item label="班级名称" prop="className">
+                                        <el-input v-model="classForm.className" placeholder="例如：22计科1班" />
+                                    </el-form-item>
+                                </el-form>
+                                <template #footer>
+                                    <el-button @click="classDialogVisible = false">取消</el-button>
+                                    <el-button type="primary" :loading="creatingClass" @click="submitCreateClass">确认创建</el-button>
+                                </template>
+                            </el-dialog>
+
+                            <el-dialog v-model="editCourseDialogVisible" title="修改课程" width="520px">
+                                <el-form :model="editCourseForm" :rules="courseRules" ref="editCourseFormRef" label-position="top">
+                                    <el-form-item label="课程名称" prop="courseName">
+                                        <el-input v-model="editCourseForm.courseName" placeholder="请输入课程名称" />
+                                    </el-form-item>
+                                    <el-form-item label="课程编号" prop="courseCode">
+                                        <el-input v-model="editCourseForm.courseCode" placeholder="请输入课程编号" />
+                                    </el-form-item>
+                                </el-form>
+                                <template #footer>
+                                    <el-button @click="editCourseDialogVisible = false">取消</el-button>
+                                    <el-button type="primary" :loading="updatingCourse" @click="submitEditCourse">确认修改</el-button>
+                                </template>
+                            </el-dialog>
+
+                            <el-dialog v-model="editClassDialogVisible" title="修改班级" width="520px">
+                                <el-form :model="editClassForm" :rules="classRules" ref="editClassFormRef" label-position="top">
+                                    <el-form-item label="所属课程" prop="courseId">
+                                        <el-select v-model="editClassForm.courseId" placeholder="请选择课程" class="w-full">
+                                            <el-option v-for="item in courses" :key="item.id" :label="item.courseName" :value="item.id" />
+                                        </el-select>
+                                    </el-form-item>
+                                    <el-form-item label="班级名称" prop="className">
+                                        <el-input v-model="editClassForm.className" placeholder="请输入班级名称" />
+                                    </el-form-item>
+                                </el-form>
+                                <template #footer>
+                                    <el-button @click="editClassDialogVisible = false">取消</el-button>
+                                    <el-button type="primary" :loading="updatingClass" @click="submitEditClass">确认修改</el-button>
+                                </template>
+                            </el-dialog>
+                        </div>
+                    `
+                },
+                StudentList: {
+                    setup() {
+                        const searchText = ref('');
+                        const selectedClassFilter = ref(null);
+                        const isModalOpen = ref(false);
+                        const isEditModalOpen = ref(false);
+                        const students = ref([]);
+                        const classes = ref([]);
+                        const loading = ref(false);
+                        const formRef = ref(null);
+                        const editFormRef = ref(null);
+                        const newStudent = ref({ name: '', studentId: '', classId: null });
+                        const editStudent = ref({ id: null, name: '', studentId: '', classId: null });
+                        const creating = ref(false);
+                        const updating = ref(false);
+                        const rules = {
+                            name: [{ required: true, message: '请输入姓名', trigger: 'blur' }],
+                            studentId: [{ required: true, message: '请输入学号', trigger: 'blur' }],
+                            classId: [{ required: true, message: '请选择班级', trigger: 'change' }]
+                        };
+
+                        const loadClasses = async () => {
+                            const resp = await fetch('/api/classes');
+                            const data = await resp.json();
+                            if (!resp.ok) throw new Error(data.error || '加载班级失败');
+                            classes.value = data || [];
+                            if (!newStudent.value.classId && classes.value.length) {
+                                newStudent.value.classId = classes.value[0].id;
+                            }
+                        };
+
+                        const loadStudents = async () => {
+                            loading.value = true;
+                            try {
+                                const params = new URLSearchParams();
+                                if (searchText.value?.trim()) params.append('search', searchText.value.trim());
+                                if (selectedClassFilter.value) params.append('class_id', selectedClassFilter.value);
+                                const resp = await fetch(`/api/students?${params.toString()}`);
+                                const data = await resp.json();
+                                if (!resp.ok) throw new Error(data.error || '加载学生失败');
+                                students.value = data || [];
+                            } catch (e) {
+                                console.error(e);
+                                ElMessage.error(e.message || '加载学生失败');
+                            } finally {
+                                loading.value = false;
+                            }
+                        };
+
+                        const openCreateStudent = () => {
+                            newStudent.value = {
+                                name: '',
+                                studentId: '',
+                                classId: classes.value[0]?.id || null
+                            };
+                            isModalOpen.value = true;
+                        };
+
+                        const openEditStudent = (row) => {
+                            editStudent.value = {
+                                id: row.id,
+                                name: row.name || '',
+                                studentId: row.studentId || '',
+                                classId: row.classId || null
+                            };
+                            isEditModalOpen.value = true;
+                        };
+
+                        const addStudent = () => {
+                            if (!formRef.value) return;
+                            formRef.value.validate(async (valid) => {
+                                if (!valid) return;
+                                creating.value = true;
+                                try {
+                                    const resp = await fetch('/api/students', {
+                                        method: 'POST',
+                                        headers: { 'Content-Type': 'application/json' },
+                                        body: JSON.stringify({
+                                            name: newStudent.value.name,
+                                            studentNumber: newStudent.value.studentId,
+                                            classId: newStudent.value.classId
+                                        })
+                                    });
+                                    const data = await resp.json();
+                                    if (!resp.ok || !data.id) throw new Error(data.error || '注册失败');
+                                    isModalOpen.value = false;
+                                    newStudent.value = { name: '', studentId: '', classId: null };
+                                    ElMessage.success('注册成功');
+                                    await loadStudents();
+                                } catch (e) {
+                                    console.error(e);
+                                    ElMessage.error(e.message || '注册失败');
+                                } finally {
+                                    creating.value = false;
+                                }
+                            });
+                        };
+
+                        const deleteStudent = async (row) => {
+                            const resp = await fetch(`/api/students/${row.id}`, {
+                                method: 'DELETE'
+                            });
+                            const data = await resp.json();
+                            if (!resp.ok || !data.success) {
+                                throw new Error(data.error || '删除失败');
+                            }
+                            ElMessage.success('已删除');
+                            await loadStudents();
+                        };
+
+                        const updateStudent = () => {
+                            if (!editFormRef.value) return;
+                            editFormRef.value.validate(async (valid) => {
+                                if (!valid) return;
+                                updating.value = true;
+                                try {
+                                    const resp = await fetch(`/api/students/${editStudent.value.id}`, {
+                                        method: 'PUT',
+                                        headers: { 'Content-Type': 'application/json' },
+                                        body: JSON.stringify({
+                                            name: editStudent.value.name,
+                                            studentNumber: editStudent.value.studentId,
+                                            classId: editStudent.value.classId
+                                        })
+                                    });
+                                    const data = await resp.json();
+                                    if (!resp.ok || !data.success) throw new Error(data.error || '修改失败');
+                                    isEditModalOpen.value = false;
+                                    ElMessage.success('学生信息已更新');
+                                    await loadStudents();
+                                } catch (e) {
+                                    console.error(e);
+                                    ElMessage.error(e.message || '修改失败');
+                                } finally {
+                                    updating.value = false;
+                                }
+                            });
+                        };
+
+
+                        const confirmDelete = (row) => {
+                            ElementPlus.ElMessageBox.confirm('确认删除该学生？', '删除确认', {
+                                confirmButtonText: '确认',
+                                cancelButtonText: '取消',
+                                type: 'warning',
+                                center: true
+                            }).then(async () => {
+                                try {
+                                    await deleteStudent(row);
+                                } catch (e) {
+                                    console.error(e);
+                                    ElMessage.error(e.message || '删除失败');
+                                }
+                            }).catch(() => {});
+                        };
+
+                        const resetFilters = async () => {
+                            searchText.value = '';
+                            selectedClassFilter.value = null;
+                            await loadStudents();
+                        };
+
+                        watch(selectedClassFilter, () => {
+                            loadStudents();
+                        });
+
+                        onMounted(async () => {
+                            try {
+                                await loadClasses();
+                                await loadStudents();
+                            } catch (e) {
+                                console.error(e);
+                                ElMessage.error(e.message || '初始化学生管理失败');
+                            }
+                        });
+
+                        return {
+                            searchText,
+                            selectedClassFilter,
+                            isModalOpen,
+                            isEditModalOpen,
+                            students,
+                            classes,
+                            loading,
+                            formRef,
+                            editFormRef,
+                            newStudent,
+                            editStudent,
+                            rules,
+                            creating,
+                            updating,
+                            openCreateStudent,
+                            openEditStudent,
+                            loadStudents,
+                            addStudent,
+                            updateStudent,
+                            confirmDelete,
+                            resetFilters
+                        };
+                    },
+                    template: `
+                        <div class="p-8 h-full flex flex-col gap-6">
+                            <div class="flex justify-between items-center">
+                                <h2 class="text-2xl font-bold text-slate-800 m-0">学生管理 & 注册</h2>
+                                <el-button type="primary" @click="openCreateStudent">
+                                    <el-icon class="mr-1"><Plus /></el-icon> 学生注册
+                                </el-button>
+                            </div>
+                            <el-card class="!rounded-xl !border-none shadow-sm flex-1 flex flex-col" body-style="padding: 0;">
+                                <div class="p-4 border-b border-slate-100 flex gap-4 bg-slate-50/50">
+                                    <el-input v-model="searchText" placeholder="搜索姓名或学号..." style="width: 300px" prefix-icon="Search" clearable @keyup.enter="loadStudents" />
+                                    <el-select v-model="selectedClassFilter" clearable placeholder="所有班级" style="width: 220px">
+                                        <el-option v-for="cl in classes" :key="cl.id" :label="cl.className" :value="cl.id" />
+                                    </el-select>
+                                    <el-button type="primary" @click="loadStudents">查询</el-button>
+                                    <el-button @click="resetFilters">重置</el-button>
+                                </div>
+                                <el-table :data="students" v-loading="loading" style="width: 100%; flex: 1;" stripe>
+                                    <el-table-column label="学生信息" min-width="180">
+                                        <template #default="scope">
+                                            <div class="flex items-center gap-3">
+                                                <el-avatar :size="32" class="!bg-blue-100 !text-blue-600"><el-icon><User /></el-icon></el-avatar>
+                                                <span class="font-medium text-slate-900">{{ scope.row.name }}</span>
+                                            </div>
+                                        </template>
+                                    </el-table-column>
+                                    <el-table-column prop="studentId" label="学号" width="180" />
+                                    <el-table-column prop="className" label="班级" width="150">
+                                        <template #default="scope">
+                                            <el-tag type="info" size="small">{{ scope.row.className }}</el-tag>
+                                        </template>
+                                    </el-table-column>
+
+                                    <el-table-column label="操作" width="160" align="right">
+                                        <template #default="scope">
+                                            <el-button type="primary" link icon="Edit" @click="openEditStudent(scope.row)">修改</el-button>
+                                            <el-button type="danger" link icon="Delete" @click="confirmDelete(scope.row)" />
+                                        </template>
+                                    </el-table-column>
+                                </el-table>
+                            </el-card>
+                            <el-dialog v-model="isModalOpen" title="新生注册" width="500px">
+                                <el-form :model="newStudent" :rules="rules" ref="formRef" label-position="top">
+                                    <el-row :gutter="20">
+                                        <el-col :span="12">
+                                            <el-form-item label="姓名" prop="name">
+                                                <el-input v-model="newStudent.name" placeholder="请输入姓名" />
+                                            </el-form-item>
+                                        </el-col>
+                                        <el-col :span="12">
+                                            <el-form-item label="学号" prop="studentId">
+                                                <el-input v-model="newStudent.studentId" placeholder="请输入学号" />
+                                            </el-form-item>
+                                        </el-col>
+                                    </el-row>
+                                    <el-form-item label="班级" prop="classId">
+                                        <el-select v-model="newStudent.classId" class="w-full" placeholder="请选择班级">
+                                            <el-option v-for="cl in classes" :key="cl.id" :label="cl.className" :value="cl.id" />
+                                        </el-select>
+                                    </el-form-item>
+                                </el-form>
+                                <template #footer>
+                                    <el-button @click="isModalOpen = false">取消</el-button>
+                                    <el-button type="primary" :loading="creating" @click="addStudent">确认注册</el-button>
+                                </template>
+                            </el-dialog>
+                            <el-dialog v-model="isEditModalOpen" title="修改学生信息" width="500px">
+                                <el-form :model="editStudent" :rules="rules" ref="editFormRef" label-position="top">
+                                    <el-row :gutter="20">
+                                        <el-col :span="12">
+                                            <el-form-item label="姓名" prop="name">
+                                                <el-input v-model="editStudent.name" placeholder="请输入姓名" />
+                                            </el-form-item>
+                                        </el-col>
+                                        <el-col :span="12">
+                                            <el-form-item label="学号" prop="studentId">
+                                                <el-input v-model="editStudent.studentId" placeholder="请输入学号" />
+                                            </el-form-item>
+                                        </el-col>
+                                    </el-row>
+                                    <el-form-item label="班级" prop="classId">
+                                        <el-select v-model="editStudent.classId" class="w-full" placeholder="请选择班级">
+                                            <el-option v-for="cl in classes" :key="cl.id" :label="cl.className" :value="cl.id" />
+                                        </el-select>
+                                    </el-form-item>
+                                </el-form>
+                                <template #footer>
+                                    <el-button @click="isEditModalOpen = false">取消</el-button>
+                                    <el-button type="primary" :loading="updating" @click="updateStudent">确认修改</el-button>
+                                </template>
+                            </el-dialog>
+                        </div>
+                    `
+                },
+                Reports: {
+                    setup() {
+                        const areaChartRef = ref(null);
+                        const weeklyStats = ref([]);
+                        const anomalies = ref([]);
+                        const anomalyMeta = ref(null);
+                        const courses = ref([]);
+                        /** 考勤异常排行所用课程（与周趋势图可分开） */
+                        const selectedCourseId = ref(null);
+                        /** 周出勤趋势图所用课程 */
+                        const chartCourseId = ref(null);
+                        const anomalyPeriod = ref('week');
+                        const loginUser = (() => {
+                            try {
+                                return JSON.parse(localStorage.getItem('userInfo') || '{}');
+                            } catch (e) {
+                                return {};
+                            }
+                        })();
+                        const warningCandidates = ref([]);
+                        const warningMeta = ref(null);
+                        const loadingWarningCandidates = ref(false);
+                        const msgTitle = ref('考勤提醒');
+                        const msgBody = ref('');
+                        const warnTableRef = ref(null);
+                        const selectedWarnRows = ref([]);
+
+                        const buildDefaultMsgBody = () => {
+                            const m = warningMeta.value;
+                            if (!m || !m.rangeStart || !m.rangeEnd) {
+                                return '老师提醒你注意上课规定。请及时调整考勤状态。如有特殊情况请按学校流程请假。';
+                            }
+                            return '检测到你在 ' + m.rangeStart + '～' + m.rangeEnd
+                                + ' 内多次存在缺勤/迟到/早退等出勤异常情况，老师提醒你注意上课规定。'
+                                + '请及时调整考勤状态。如有特殊情况请按学校流程请假。';
+                        };
+
+                        const loadWarningCandidates = async () => {
+                            if (!selectedCourseId.value) {
+                                warningCandidates.value = [];
+                                warningMeta.value = null;
+                                return;
+                            }
+                            loadingWarningCandidates.value = true;
+                            try {
+                                const params = new URLSearchParams();
+                                params.set('course_id', String(selectedCourseId.value));
+                                params.set('threshold', '0.2');
+                                params.set('min_sessions', '1');
+                                /** 与考勤异常排行同一周期：week→rolling7，semester→学期区间 */
+                                params.set('period', anomalyPeriod.value === 'semester' ? 'semester' : 'rolling7');
+                                const resp = await fetch('/api/reports/warning-candidates?' + params.toString());
+                                const data = await resp.json();
+                                if (!resp.ok) throw new Error(data.error || '加载建议名单失败');
+                                warningCandidates.value = Array.isArray(data.items) ? data.items : [];
+                                warningMeta.value = data.meta || null;
+                                if (!String(msgBody.value || '').trim()) {
+                                    msgBody.value = buildDefaultMsgBody();
+                                }
+                                selectedWarnRows.value = [];
+                            } catch (e) {
+                                console.error(e);
+                                ElMessage.error(e.message || '加载建议名单失败');
+                            } finally {
+                                loadingWarningCandidates.value = false;
+                            }
+                        };
+
+                        const onWarnSelectionChange = (rows) => {
+                            selectedWarnRows.value = rows || [];
+                        };
+
+                        const sendWarningMessages = async () => {
+                            const rows = selectedWarnRows.value || [];
+                            const ids = rows.map((r) => r.studentId);
+                            if (!ids.length) {
+                                ElMessage.warning('请先勾选要发送的学生');
+                                return;
+                            }
+                            if (!loginUser || !loginUser.id || loginUser.role !== 'teacher') {
+                                ElMessage.error('请以教师账号登录后发送');
+                                return;
+                            }
+                            const title = String(msgTitle.value || '').trim();
+                            const body = String(msgBody.value || '').trim();
+                            if (!title || !body) {
+                                ElMessage.warning('请填写标题与正文');
+                                return;
+                            }
+                            try {
+                                const resp = await fetch('/api/messages/to-students', {
+                                    method: 'POST',
+                                    headers: { 'Content-Type': 'application/json' },
+                                    body: JSON.stringify({
+                                        studentIds: ids,
+                                        title,
+                                        body,
+                                        courseId: selectedCourseId.value,
+                                        senderUserId: loginUser.id
+                                    })
+                                });
+                                const data = await resp.json();
+                                if (!resp.ok) throw new Error(data.error || '发送失败');
+                                ElMessage.success('已向 ' + (data.sent != null ? data.sent : ids.length) + ' 名学生发送消息');
+                                selectedWarnRows.value = [];
+                                if (warnTableRef.value && typeof warnTableRef.value.clearSelection === 'function') {
+                                    warnTableRef.value.clearSelection();
+                                }
+                            } catch (e) {
+                                console.error(e);
+                                ElMessage.error(e.message || '发送失败');
+                            }
+                        };
+
+                        const areaChartInstance = ref(null);
+                        const onAreaChartResize = () => {
+                            if (areaChartInstance.value) areaChartInstance.value.resize();
+                        };
+
+                        const loadCoursesForReports = async () => {
+                            const resp = await fetch('/api/courses');
+                            const data = await resp.json();
+                            if (!resp.ok) return;
+                            courses.value = Array.isArray(data) ? data : [];
+                            if (!selectedCourseId.value && courses.value.length) {
+                                selectedCourseId.value = courses.value[0].id;
+                            }
+                            if (!chartCourseId.value && courses.value.length) {
+                                chartCourseId.value = courses.value[0].id;
+                            }
+                        };
+
+                        const loadWeeklyStatsForReports = async () => {
+                            let url = '/api/reports/weekly-stats';
+                            if (chartCourseId.value) {
+                                url += '?course_id=' + encodeURIComponent(String(chartCourseId.value));
+                            }
+                            const weeklyResp = await fetch(url);
+                            const weeklyData = await weeklyResp.json();
+                            if (!weeklyResp.ok) throw new Error(weeklyData.error || '加载周趋势失败');
+                            weeklyStats.value = weeklyData || [];
+                        };
+
+                        const buildAreaChartOption = () => ({
+                            tooltip: { trigger: 'axis', confine: true },
+                            grid: { left: 40, right: 20, top: 28, bottom: 28, containLabel: true },
+                            xAxis: {
+                                type: 'category',
+                                boundaryGap: false,
+                                data: (weeklyStats.value || []).map(s => s.date),
+                                axisLabel: { interval: 0, overflow: 'truncate' }
+                            },
+                            yAxis: { type: 'value', scale: false },
+                            series: [{
+                                name: '出勤',
+                                type: 'line',
+                                smooth: true,
+                                lineStyle: { width: 3, color: '#3b82f6' },
+                                areaStyle: {
+                                    color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
+                                        { offset: 0, color: 'rgba(59,130,246,0.3)' },
+                                        { offset: 1, color: 'rgba(59,130,246,0)' }
+                                    ])
+                                },
+                                data: (weeklyStats.value || []).map(s => s.present || 0)
+                            }, {
+                                name: '请假',
+                                type: 'line',
+                                smooth: true,
+                                lineStyle: { width: 2, color: '#64748b' },
+                                data: (weeklyStats.value || []).map(s => s.leave || 0)
+                            }]
+                        });
+
+                        const syncAreaChart = () => {
+                            if (!areaChartInstance.value) return;
+                            areaChartInstance.value.setOption(buildAreaChartOption(), { notMerge: true });
+                        };
+
+                        const loadAnomalyLeaders = async () => {
+                            if (!selectedCourseId.value) {
+                                anomalies.value = [];
+                                anomalyMeta.value = null;
+                                return;
+                            }
+                            const resp = await fetch(
+                                `/api/reports/anomaly-leaders?course_id=${selectedCourseId.value}&period=${anomalyPeriod.value}&limit=5`
+                            );
+                            const data = await resp.json();
+                            if (!resp.ok) throw new Error(data.error || '加载异常排行失败');
+                            anomalies.value = Array.isArray(data.items) ? data.items : [];
+                            anomalyMeta.value = data.meta || null;
+                        };
+
+                        const onAnomalyPeriodOrCourseChange = async () => {
+                            await loadAnomalyLeaders();
+                            await loadWarningCandidates();
+                        };
+
+                        const loadReportData = async () => {
+                            await loadCoursesForReports();
+                            await loadWeeklyStatsForReports();
+                            await loadAnomalyLeaders();
+                            await loadWarningCandidates();
+                        };
+
+                        const onChartCourseChange = async () => {
+                            try {
+                                await loadWeeklyStatsForReports();
+                                syncAreaChart();
+                            } catch (e) {
+                                console.error(e);
+                                ElMessage.error(e.message || '加载周趋势失败');
+                            }
+                        };
+
+                        onMounted(() => {
+                            loadReportData().then(() => {
+                                if (areaChartRef.value) {
+                                    if (areaChartInstance.value) {
+                                        areaChartInstance.value.dispose();
+                                        areaChartInstance.value = null;
+                                    }
+                                    const chart = echarts.init(areaChartRef.value);
+                                    areaChartInstance.value = chart;
+                                    chart.setOption(buildAreaChartOption());
+                                    requestAnimationFrame(onAreaChartResize);
+                                    window.addEventListener('resize', onAreaChartResize);
+                                }
+                            }).catch((e) => {
+                                console.error(e);
+                                ElMessage.error(e.message || '加载报表数据失败');
+                            });
+                        });
+
+                        onUnmounted(() => {
+                            window.removeEventListener('resize', onAreaChartResize);
+                            if (areaChartInstance.value) {
+                                try {
+                                    areaChartInstance.value.dispose();
+                                } catch (e) { /* ignore */ }
+                                areaChartInstance.value = null;
+                            }
+                        });
+
+                        return {
+                            areaChartRef,
+                            anomalies,
+                            anomalyMeta,
+                            courses,
+                            selectedCourseId,
+                            chartCourseId,
+                            anomalyPeriod,
+                            loadAnomalyLeaders,
+                            loadWarningCandidates,
+                            onAnomalyPeriodOrCourseChange,
+                            onChartCourseChange,
+                            warningCandidates,
+                            warningMeta,
+                            loadingWarningCandidates,
+                            msgTitle,
+                            msgBody,
+                            warnTableRef,
+                            selectedWarnRows,
+                            onWarnSelectionChange,
+                            sendWarningMessages
+                        };
+                    },
+                    template: `
+                        <div class="h-full min-h-0 flex flex-col overflow-y-auto overflow-x-hidden box-border p-4 md:p-6 gap-5">
+                            <div class="flex justify-between items-center shrink-0">
+                                <h2 class="text-2xl font-bold text-slate-800 m-0">数据报表分析</h2>
+                            </div>
+                            <div class="grid grid-cols-1 lg:grid-cols-2 gap-5 lg:gap-6 shrink-0 lg:items-start">
+                                <el-card class="reports-chart-card !rounded-xl !border-none shadow-sm !flex !flex-col min-h-0 h-full lg:max-h-[288px]" body-style="padding: 16px 20px; display: flex; flex-direction: column; flex: 1; min-height: 0; overflow: hidden;">
+                                    <div class="flex flex-wrap items-center justify-between gap-3 mb-3 shrink-0">
+                                        <h3 class="text-lg font-bold text-slate-800 m-0">周出勤趋势图</h3>
+                                        <el-select
+                                            v-model="chartCourseId"
+                                            placeholder="选择课程（趋势）"
+                                            filterable
+                                            clearable
+                                            class="!w-44 min-w-[11rem]"
+                                            size="default"
+                                            @change="onChartCourseChange"
+                                        >
+                                            <el-option v-for="c in courses" :key="c.id" :label="c.courseName" :value="c.id" />
+                                        </el-select>
+                                    </div>
+                                    <div ref="areaChartRef" class="w-full shrink-0 overflow-hidden rounded-md min-w-0 select-none" style="height: 220px;"></div>
+                                </el-card>
+                                <el-card class="!rounded-xl !border-none shadow-sm shrink-0 flex flex-col overflow-hidden lg:max-h-[min(70vh,560px)]" body-style="padding: 0; display: flex; flex-direction: column; max-height: inherit;">
+                                    <div class="px-5 py-3 border-b border-slate-100 bg-slate-50 flex flex-col gap-2 shrink-0">
+                                        <h3 class="text-lg font-bold text-slate-800 m-0">考勤异常排行 (Top 5)</h3>
+                                        <div class="flex flex-wrap items-center gap-2">
+                                            <el-select v-model="selectedCourseId" placeholder="选择课程（排行）" class="anomaly-course-select flex-1 min-w-[10rem]" size="default" @change="onAnomalyPeriodOrCourseChange">
+                                                <el-option v-for="c in courses" :key="c.id" :label="c.courseName" :value="c.id" />
+                                            </el-select>
+                                            <el-radio-group v-model="anomalyPeriod" size="small" @change="onAnomalyPeriodOrCourseChange">
+                                                <el-radio-button label="week">近一周</el-radio-button>
+                                                <el-radio-button label="semester">本学期</el-radio-button>
+                                            </el-radio-group>
+                                        </div>
+                                    </div>
+                                    <p v-if="anomalyMeta && anomalyMeta.rangeStart" class="px-5 py-2 text-xs text-slate-500 m-0 bg-slate-50/80 border-b border-slate-100 shrink-0">
+                                        统计区间：{{ anomalyMeta.rangeStart }} ~ {{ anomalyMeta.rangeEnd }}（{{ anomalyMeta.periodLabel }}）
+                                    </p>
+                                    <div class="px-5 pb-4 pt-2 overflow-x-auto overflow-y-auto flex-1 min-h-0">
+                                        <el-table v-if="anomalies.length" :data="anomalies" style="width: 100%" class="min-w-0" size="small">
+                                            <el-table-column label="排名" width="56" align="center">
+                                                <template #default="scope">{{ scope.$index + 1 }}</template>
+                                            </el-table-column>
+                                            <el-table-column prop="name" label="学生姓名" min-width="88" />
+                                            <el-table-column prop="studentNumber" label="学号" width="108" />
+                                            <el-table-column prop="anomalyTotal" label="异常合计" width="84" align="center" />
+                                            <el-table-column label="构成（场次）" min-width="200">
+                                                <template #default="scope">
+                                                    <span class="text-slate-600 text-xs">缺勤 {{ scope.row.absentCount }} · 迟到 {{ scope.row.lateCount }} · 早退 {{ scope.row.earlyLeaveCount }}</span>
+                                                </template>
+                                            </el-table-column>
+                                        </el-table>
+                                        <div v-else class="py-8 text-center text-sm text-slate-400">该周期内暂无考勤异常记录</div>
+                                    </div>
+                                </el-card>
+                            </div>
+                            <el-card class="!rounded-xl !border-none shadow-sm !flex !flex-col min-h-0 overflow-hidden report-warn-card" body-style="padding: 16px 20px; display: flex; flex-direction: column; flex: 1; min-height: 0; max-height: min(70vh, 900px); overflow: hidden;">
+                                <h3 class="text-lg font-bold text-slate-800 mb-1 mt-0 shrink-0">智能预警</h3>
+                                <p class="text-sm text-slate-600 m-0 mb-3 leading-relaxed">按已确认场次统计，缺勤、迟到和早退占应到场次至少 20% 时列入建议名单。已批准请假不计为异常。</p>
+                                <div class="reports-hide-scrollbar flex-1 min-h-0 overflow-y-auto overflow-x-hidden pr-1 space-y-4 text-[15px]">
+                                    <el-table
+                                        ref="warnTableRef"
+                                        v-loading="loadingWarningCandidates"
+                                        :data="warningCandidates"
+                                        style="width: 100%"
+                                        max-height="280"
+                                        @selection-change="onWarnSelectionChange"
+                                    >
+                                        <el-table-column type="selection" width="46" />
+                                        <el-table-column prop="name" label="姓名" min-width="80" />
+                                        <el-table-column prop="studentNumber" label="学号" min-width="112" />
+                                        <el-table-column label="应到" width="64" align="center"><template #default="scope">{{ scope.row.expectedSessions }}</template></el-table-column>
+                                        <el-table-column label="异常" width="64" align="center"><template #default="scope">{{ scope.row.anomalySessions }}</template></el-table-column>
+                                        <el-table-column label="占比" width="76" align="center"><template #default="scope">{{ scope.row.anomalyRatioPercent }}%</template></el-table-column>
+                                    </el-table>
+                                    <div v-if="!warningCandidates.length && !loadingWarningCandidates" class="text-sm text-slate-400 text-center py-2">暂无异常场次占比超过20%的学生或无已结束点名数据</div>
+                                    <el-input v-model="msgTitle" class="mt-2" placeholder="消息标题" maxlength="200" show-word-limit />
+                                    <el-input v-model="msgBody" type="textarea" :rows="4" placeholder="消息正文" maxlength="2000" show-word-limit />
+                                    <el-button type="primary" :disabled="loadingWarningCandidates" class="shrink-0" @click="sendWarningMessages">向选中学生发送</el-button>
+                                </div>
+                            </el-card>
+                        </div>
+                    `
+                },
+                LeaveManagement: {
+                    setup() {
+                        const loading = ref(false);
+                        const leaveRequests = ref([]);
+                        const statusFilter = ref('');
+                        const dateFilter = ref('');
+
+                        const loadLeaveRequests = async () => {
+                            loading.value = true;
+                            try {
+                                const params = new URLSearchParams();
+                                params.append('limit', '100');
+                                if (statusFilter.value) params.append('status', statusFilter.value);
+                                if (dateFilter.value) params.append('leave_date', dateFilter.value);
+                                const resp = await fetch(`/api/leave-requests?${params.toString()}`);
+                                const data = await resp.json();
+                                if (!resp.ok) throw new Error(data.error || '加载请假列表失败');
+                                leaveRequests.value = data || [];
+                            } catch (e) {
+                                console.error(e);
+                                ElMessage.error(e.message || '加载请假列表失败');
+                            } finally {
+                                loading.value = false;
+                            }
+                        };
+
+                        onMounted(() => {
+                            loadLeaveRequests();
+                        });
+
+                        return { loading, leaveRequests, statusFilter, dateFilter, loadLeaveRequests };
+                    },
+                    template: `
+                        <div class="p-8 h-full flex flex-col gap-6">
+                            <div class="flex justify-between items-center">
+                                <h2 class="text-2xl font-bold text-slate-800 m-0">请假管理</h2>
+                                <div class="flex gap-2">
+                                    <el-select v-model="statusFilter" clearable placeholder="全部状态" style="width: 150px">
+                                        <el-option label="待审批" value="pending" />
+                                        <el-option label="已批准" value="approved" />
+                                        <el-option label="已驳回" value="rejected" />
+                                    </el-select>
+                                    <el-date-picker v-model="dateFilter" type="date" value-format="YYYY-MM-DD" placeholder="请假日期" style="width: 180px" />
+                                    <el-button type="primary" @click="loadLeaveRequests">查询</el-button>
+                                </div>
+                            </div>
+                            <el-card class="!rounded-xl !border-none shadow-sm flex-1" body-style="padding: 0;">
+                                <el-table :data="leaveRequests" v-loading="loading" stripe style="width: 100%;">
+                                    <el-table-column prop="leaveDate" label="请假日期" width="130" />
+                                    <el-table-column prop="name" label="学生" min-width="120" />
+                                    <el-table-column prop="studentNumber" label="学号" width="140" />
+                                    <el-table-column prop="className" label="班级" width="140" />
+                                    <el-table-column prop="courseName" label="课程" min-width="160" />
+                                    <el-table-column prop="reason" label="请假原因" min-width="220" />
+                                    <el-table-column label="状态" width="110">
+                                        <template #default="scope">
+                                            <el-tag :type="scope.row.status === 'approved' ? 'success' : (scope.row.status === 'rejected' ? 'danger' : 'warning')" size="small">
+                                                {{ scope.row.status === 'approved' ? '已同步' : (scope.row.status === 'rejected' ? '已驳回' : '待审批') }}
+                                            </el-tag>
+                                        </template>
+                                    </el-table-column>
+                                </el-table>
+                            </el-card>
+                        </div>
+                    `
+                },
+                Sidebar: {
+                    props: ['currentView'],
+                    emits: ['update:currentView', 'logout'],
+                    setup(props, { emit }) {
+                        const handleSelect = (key) => {
+                            emit('update:currentView', key);
+                        };
+                        const handleLogout = async () => {
+                            await fetch('/api/auth/logout', { method: 'POST' });
+                            localStorage.removeItem('userInfo');
+                            window.location.href = 'login-page.html';
+                        };
+                        return { handleSelect, handleLogout };
+                    },
+                    template: `
+                        <div class="w-64 bg-[#0f172a] text-white flex flex-col h-screen shrink-0 shadow-xl z-10">
+                            <div class="p-6 border-b border-slate-800 flex items-center gap-3">
+                                <div class="bg-blue-600 p-2 rounded-lg">
+                                    <el-icon :size="24" color="white"><UserFilled /></el-icon>
+                                </div>
+                                <div>
+                                    <h1 class="text-lg font-bold tracking-tight m-0 leading-tight">智考通</h1>
+                                </div>
+                            </div>
+                            <el-menu :default-active="currentView" class="el-menu-vertical-demo flex-1 border-r-0" background-color="#0f172a" text-color="#94a3b8" active-text-color="#fff" @select="handleSelect">
+                                <el-menu-item index="dashboard">
+                                    <el-icon><DataBoard /></el-icon>
+                                    <span>系统主页</span>
+                                </el-menu-item>
+                                <el-menu-item index="attendance">
+                                    <el-icon><Camera /></el-icon>
+                                    <span>实时考勤</span>
+                                </el-menu-item>
+                                <el-menu-item index="students">
+                                    <el-icon><User /></el-icon>
+                                    <span>学生管理</span>
+                                </el-menu-item>
+                                <el-menu-item index="courseClass">
+                                    <el-icon><Collection /></el-icon>
+                                    <span>课程/班级管理</span>
+                                </el-menu-item>
+                                <el-menu-item index="leave">
+                                    <el-icon><Document /></el-icon>
+                                    <span>请假管理</span>
+                                </el-menu-item>
+                                <el-menu-item index="reports">
+                                    <el-icon><TrendCharts /></el-icon>
+                                    <span>数据报表</span>
+                                </el-menu-item>
+                            </el-menu>
+                            <div class="p-4 border-t border-slate-800">
+                                <el-button type="info" text class="w-full !justify-start !text-slate-400 hover:!bg-slate-800 hover:!text-white" @click="handleLogout">
+                                    <el-icon class="mr-2"><SwitchButton /></el-icon>
+                                    退出登录
+                                </el-button>
+                            </div>
+                        </div>
+                    `
+                }
+            },
+            setup() {
+                const currentView = ref('dashboard');
+                const currentComponent = computed(() => {
+                    switch (currentView.value) {
+                        case 'dashboard': return 'Dashboard';
+                        case 'attendance': return 'AttendanceScanner';
+                        case 'students': return 'StudentList';
+                        case 'courseClass': return 'CourseClassManager';
+                        case 'leave': return 'LeaveManagement';
+                        case 'reports': return 'Reports';
+                        default: return 'Dashboard';
+                    }
+                });
+                return { currentView, currentComponent };
+            },
+            template: `
+                <div class="common-layout h-screen flex overflow-hidden">
+                    <Sidebar :currentView="currentView" @update:currentView="currentView = $event" @logout="handleLogout" />
+                    <div class="flex-1 bg-slate-50 overflow-y-auto overflow-x-hidden relative min-h-0">
+                        <div class="mx-auto h-full min-h-0 w-full flex flex-col" :class="currentView === 'reports' ? 'max-w-none px-2 sm:px-4 lg:px-6' : 'max-w-7xl'">
+                            <component :is="currentComponent" class="flex-1 min-h-0 min-w-0" />
+                        </div>
+                    </div>
+                </div>
+            `,
+            methods: {
+                async handleLogout() {
+                    await fetch('/api/auth/logout', { method: 'POST' });
+                    localStorage.removeItem('userInfo');
+                    window.location.href = 'login-page.html';
+                }
+            }
+        };
+
+        const app = createApp(App);
+
+        // 注册所有图标
+        for (const [key, component] of Object.entries(ElementPlusIconsVue)) {
+            app.component(key, component);
+        }
+
+        app.use(ElementPlus);
+        app.mount('#app');
+    </script>
+</body>
+</html>
