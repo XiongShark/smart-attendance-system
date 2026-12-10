@@ -1,28 +1,18 @@
 # 智慧课堂考勤系统
 
-## 为什么做
+一次点名只能知道当时谁在场。这个系统支持在课前、课中、课末分次采集，区分出勤、迟到、早退和缺勤。老师确认后可以回查、导出记录，也能按课程查看异常并发送提醒。学生登录后能查自己的结果和消息。
 
-一次点名只能知道当时谁在场。老师想区分迟到和早退、回看一段时间的出勤情况，学生也需要能自己查到结果。
+## 一堂课的演示
 
-## 做了什么
+- **采集。** 教师选「数据分析导论」和「示例班 A」。按三个时段各采集一次，分别采到 2、3、2 人。确认后，四种考勤状态各一人。
+- **跟进。** 打开「数据报表」，选中 `DEMO-S002` 并发送提醒。样例中，该生近一周有 5 场已确认记录，其中 3 场异常。
+- **自查。** 换用该学生的账号，在「我的考勤」查看结果，在「消息中心」查收提醒。
 
-老师按需在课前、课中、课末采集，复核后确认本堂课的考勤。确认的记录可以查询和导出，也能用来统计异常并发送提醒。学生登录后能查自己的考勤和消息。
+想了解具体规则，可以看 [产品需求文档](docs/产品需求文档.md)。想看演示验收结果，可以直接看 [验收样例](docs/系统设计与验收.md#验收记录)。
 
-快速了解项目，先看下面的三步演示，再看验收样例。想了解规则和范围，可以读产品需求文档。
+## 本地运行
 
-[验收样例](docs/系统设计与验收.md#验收记录) · [产品需求文档](docs/产品需求文档.md) · [回归脚本](backend/verify_demo.py)
-
-## 怎么用
-
-### 三步演示
-
-1. 用教师示例账号进入「实时考勤」，选择「数据分析导论」和「示例班 A」。按课前、课中、课末各采集一次，确认后可看到出勤、迟到、早退和缺勤各一人。
-2. 打开「数据报表」，查看异常比例，勾选 `DEMO-S002` 并发送提醒。
-3. 换用学生示例账号，在「我的考勤」看结果，在「消息中心」查收提醒。
-
-### 本地运行
-
-需要 Python 3.9 或以上、Node.js 和 pnpm。在仓库根目录运行以下命令。
+准备 Python 3.9 或以上、Node.js 和 pnpm。在仓库根目录执行以下命令。
 
 ```sh
 python3 -m venv .venv
@@ -33,16 +23,16 @@ pnpm run build
 python backend/app.py
 ```
 
-打开 [本地登录页](http://127.0.0.1:8765/)。页面可一键填入教师账号 `DEMO-T001` 或学生账号 `DEMO-S002`，示例口令为 `attendance-demo`。
+打开 [本地登录页](http://127.0.0.1:8765/)，一键填入教师账号 `DEMO-T001` 或学生账号 `DEMO-S002`。演示口令为 `attendance-demo`。示例班级和采集结果均为虚构数据。
 
-演示使用虚构班级和样例采集。可运行 `python backend/verify_demo.py` 复验结算、异常预警与提醒查收。
+安装后也可运行 `python backend/verify_demo.py` 检查考勤结算、异常预警和学生收件箱。
 
 <details>
-<summary>本地数据与可选图片识别</summary>
+<summary>样例数据库与本地图片识别</summary>
 
-示例记录保存在 `.local/attendance.sqlite3`。设置 `ATTENDANCE_DB` 可指定另一个数据库文件，首次启动时会按当日日期生成独立样例。
+示例记录保存在 `.local/attendance.sqlite3`。设置 `ATTENDANCE_DB` 可以另建独立的样例数据库。
 
-要启用本地图片识别，可安装 `backend/requirements-face.txt`。将 Dlib 模型 `shape_predictor_68_face_landmarks.dat` 和 `dlib_face_recognition_resnet_model_v1.dat` 放在仓库外，并按学号子目录准备获授权的注册图片。
+要启用本地图片识别，先安装 `backend/requirements-face.txt`。将 `shape_predictor_68_face_landmarks.dat` 和 `dlib_face_recognition_resnet_model_v1.dat` 放在仓库外的模型目录，注册照片须获授权，并按学号分目录存放。
 
 ```sh
 ATTENDANCE_MODEL_DIR=/path/to/dlib-models \
@@ -50,6 +40,6 @@ ATTENDANCE_FACE_REGISTER_DIR=/path/to/local-registered-images \
 python backend/app.py
 ```
 
-启动后，教师端会显示「本地图片识别」。演示流程用样例验证，图片识别效果需要另外测试。
+启动后，教师端会显示「本地图片识别」。真实图片的识别效果待单独测试。
 
 </details>
