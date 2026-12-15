@@ -1,5 +1,7 @@
 # 智慧课堂考勤系统
 
+**[查看作品介绍](docs/portfolio.pdf)**
+
 [![智慧课堂考勤系统作品集封面，点击查看 PDF](docs/figures/portfolio-cover.png)](docs/portfolio.pdf)
 
 高校课堂常用人工点名或纸质签到。人工点名会占用上课时间，纸质签到容易出现漏签和代签，分散的考勤记录也不便按课程汇总。
